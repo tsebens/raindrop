@@ -1,0 +1,18 @@
+name: Project setup
+description: >
+  Installs the project's toolchain for CI and every pipeline role. Delete this folder if the
+  project needs nothing beyond what ubuntu-latest ships.
+
+inputs:
+  role:
+    description: The role about to run (organization, plan-review, development, review, audit), or ci
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # Example: planning roles only read issues and code, so they skip the heavy install.
+    - name: Toolchain
+      if: inputs.role == 'ci' || inputs.role == 'development' || inputs.role == 'review'
+      shell: bash
+      run: echo "Install compilers, engines or packages here."

@@ -1,0 +1,74 @@
+name: CI
+
+# The pipeline's CI: the project's own checks (.pipeline/check.sh), plus the dispatcher's unit tests.
+# A green PR head gets `ci-green`, which starts review; a red arc PR goes back to the development
+# role through `changes-requested`. Projects add their own jobs in separate workflow files; only
+# this job decides `ci-green`, so anything that must gate a merge belongs in .pipeline/check.sh.
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      # ci-green is applied with the PAT, not GITHUB_TOKEN: label events made with
+      # GITHUB_TOKEN do not start other workflows, and the review role fires on this label.
+      GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+      PR: ${{ github.event.pull_request.number }}
+      IS_LOCAL_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2   # the PR merge commit and its parents, so checks can see which files the PR changed
+
+      # The review role fires when ci-green is ADDED (docs/process.md, "Triggers"). Drop it on
+      # every PR run so the label only ever describes the current head; add it back on success.
+      - name: Clear ci-green
+        if: env.IS_LOCAL_PR == 'true'
+        run: gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --remove-label ci-green || true
+
+      - name: Dispatcher unit tests
+        run: .github/scripts/test_dispatch.sh
+
+      - name: Project setup
+        if: hashFiles('.pipeline/setup/action.yml') != ''
+        uses: ./.pipeline/setup
+        with:
+          role: ci
+
+      - name: Project checks
+        env:
+          LOG_DIR: ${{ runner.temp }}/pipeline-logs
+        run: |
+          mkdir -p "$LOG_DIR"
+          .pipeline/check.sh
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipeline-logs
+          path: ${{ runner.temp }}/pipeline-logs
+          if-no-files-found: ignore
+
+      - name: Mark ci-green
+        if: success() && env.IS_LOCAL_PR == 'true'
+        run: gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --add-label ci-green
+
+      # A red arc PR goes back to the development role (rework mode) through the same label
+      # the reviewer uses, with a comment that says CI, not a reviewer, sent it.
+      - name: Send arc PR to rework
+        if: failure() && env.IS_LOCAL_PR == 'true' && startsWith(github.event.pull_request.head.ref, 'arc/')
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body "## CI failed
+
+          Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} (head ${HEAD_SHA}). The development role takes it from here in rework mode; check output is in the run's \`pipeline-logs\` artifact."
+          gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --add-label changes-requested
