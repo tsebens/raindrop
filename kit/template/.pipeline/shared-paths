@@ -1,0 +1,4 @@
+# Paths the dispatcher compares by exact path only (one per line). Arcs name files under these, so
+# two arcs that each add a different file here can run at once. Everything else overlaps by prefix.
+docs
+tests
