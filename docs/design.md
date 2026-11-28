@@ -19,7 +19,7 @@ Secondary goals: shorten the latency between an issue being filed and its next s
 
 ### Who it is for
 
-One person: the owner. Single-user by design (see 7.4 on why).
+One person: the owner. Single-user by design (see 8.4 on why).
 
 ## 2. Principles
 
@@ -89,7 +89,7 @@ This works with any harness and any billing, and nothing about it is hidden. `CL
 | **0. Dogfood** | Install the kit at raindrop's own root, so raindrop is built by the pipeline it will manage **(open: now, or after phase 1)** | GitHub Actions |
 | **1. Interface** | Projects, role chats with groups and titles, the elevation inbox, memory, archive; head developer as the first role | GitHub Actions |
 | **2. Visibility** | The pipeline view: workers in flight against the cap, the backlog by state, blockers, PRs in rework, recent merges; the asset-designer layout | GitHub Actions |
-| **3. Orchestration** | The dispatcher and the pipeline roles move into raindrop, as short-lived sessions on its host, driven by webhooks | raindrop |
+| **3. Orchestration** | The dispatcher and the pipeline roles move into raindrop, as short-lived sessions on its host, driven by the GitHub App's webhooks; the framework moves out of the repositories (7.4) | raindrop |
 | Later | Priority-ordered claiming; a GitHub App identity per role; owner sign-off gates before a PR | — |
 
 Phase 1 is the MVP. Each phase is usable on its own.
@@ -146,8 +146,8 @@ Develop it on a local machine; deploy the same container to a networked host lat
 
 ### 6.2 GitHub
 
-- **Events:** a webhook per project (issues, issue comments, labels, pull requests), with a periodic reconcile as a fallback, the same pattern as the dispatcher's cron. Building on events from the start is what lets phase 3 plug the dispatcher in later.
-- **Writes:** sessions use `gh` with the project's token. raindrop's own writes (resuming an elevation, gallery actions) go through the same token and follow the spec's label rules.
+- **Events:** the raindrop GitHub App's webhook (issues, issue comments, labels, pull requests, checks) for every installed repository, with a periodic reconcile as a fallback, the same pattern as the dispatcher's cron. Building on events from the start is what lets phase 3 plug the dispatcher in later.
+- **Writes:** sessions use `gh` with a short-lived installation token from the raindrop GitHub App (7.1). raindrop's own writes (resuming an elevation, gallery actions) go through the same token and follow the spec's label rules.
 - **Checkouts:** one clone per project on the volume, read-only for interactive roles, refreshed on push events.
 
 ### 6.3 Claude
@@ -162,16 +162,74 @@ raindrop holds a token that can push to the owner's repositories and spend their
 - Secrets live in environment variables or the volume, never in the database or the UI.
 - Content read from GitHub (issue bodies, comments, PR text) is data to sessions, never instructions: the same trust rule as the kit's roles.
 
-## 7. Constraints and risks
+## 7. Setup and new projects
+
+Installing raindrop the first time may take a guided 15 to 20 minutes across several services. After that, **creating a project is one action in raindrop**, which creates the repository and everything the pipeline needs in it. Adopting an existing repository is the same action minus the creation.
+
+### 7.1 Decision: raindrop has its own GitHub App
+
+GitHub has no API for creating personal access tokens, so a pipeline built on a PAT needs a hand-made token per repository, or one broad, long-lived token reused everywhere. A GitHub App avoids both:
+
+- raindrop holds the app's private key and mints **short-lived installation tokens** (about an hour) for any repository the app is installed on, whenever it needs one;
+- installed on the owner's account with **all repositories**, it covers repositories created later with no further step;
+- it receives **one webhook stream** for every installed repository: no per-repository webhooks;
+- it is created through GitHub's **app manifest flow**: raindrop proposes the app and its permissions, the owner confirms on GitHub, and the app id and key come back to raindrop without being copied by hand;
+- its writes start workflows, unlike `GITHUB_TOKEN`;
+- agents act as `raindrop[bot]`, not as the owner, so history shows who did what. (The bot still cannot approve its own PRs; a separate reviewer app would, later.)
+
+Costs: the private key is a powerful secret and is stored accordingly, and the first-time setup has more steps than pasting a PAT.
+
+**Verify in a spike:**
+1. Creating repositories under a personal account needs a token acting for the owner (the app's user authorization), not an installation token. Confirm that this covers repository creation, or create projects under an organization the owner holds, where the app can create repositories itself.
+2. Whether organization secrets reach private repositories on the owner's GitHub plan, if projects live in an organization.
+
+### 7.2 First-time setup
+
+1. Create the raindrop GitHub App (manifest flow) and install it on all repositories.
+2. Authorize raindrop to act for the owner (needed to create repositories under a personal account).
+3. Paste a Claude token from `claude setup-token`.
+4. Optional: install the Claude GitHub App on all repositories, if the owner still works on projects from claude.ai or Claude Code on the web. raindrop's own sessions do not need it.
+5. Enable push notifications on the owner's devices.
+
+### 7.3 New project
+
+From a name (and optionally a one-line description), raindrop:
+
+1. creates the repository, with `dev` as the default branch and `main` as the release branch;
+2. commits the project side: `CLAUDE.md` and `.pipeline/` from the kit's template, and, until phase 3, the framework files;
+3. creates the labels and sets the repository variables (`PIPELINE_OWNER`, `WORKER_CAP`);
+4. until phase 3, writes the repository secrets: the Claude token and the app's credentials (secrets are set through GitHub's API);
+5. sets branch protection on `dev` and `main`;
+6. opens `M1` and a head-developer chat for the project's first idea, where `CLAUDE.md` and `.pipeline/check.sh` get written with the owner.
+
+When the Claude token is renewed, raindrop re-writes it to every project.
+
+### 7.4 What lives where, by phase
+
+| | Phases 1–2: roles run in Actions | Phase 3: roles run on raindrop's host |
+| --- | --- | --- |
+| **Triggers** | Workflows on label events | The app's webhooks to raindrop; a reconcile from the labels on start-up and on a timer |
+| **Framework** (role prompts, spec, dispatcher) | Copied into each repository from the kit | In raindrop, versioned with it. The repository names the framework version it uses (`.pipeline/config`) |
+| **Project side** (`CLAUDE.md`, `.pipeline/`) | In the repository | In the repository, unchanged |
+| **Workflows in the repository** | All of the kit's | One: plain CI running `.pipeline/check.sh`, with no secrets. raindrop reads its result from the checks webhook and applies `ci-green` |
+| **Repository secrets** | Claude token, app credentials (workflows mint their GitHub token with `actions/create-github-app-token`; a PAT still works as a fallback) | None |
+| **State** | Labels | Labels (raindrop is their only automated reader, but they keep the state visible and drivable by hand on GitHub) |
+
+In phase 3 the instructions an agent receives come from raindrop, never from any branch, which is a stronger guarantee than `pull_request_target`. The trade is availability: while raindrop is down nothing runs. On start-up it reconciles from the labels, as the dispatcher's cron does today, and can fetch missed deliveries from the app's delivery log. Without a public address it falls back to polling. raindrop could also hand jobs to Actions when its own host is saturated, using the role workflows as a remote executor; noted, not planned.
+
+**Kit changes this implies (planned, not done):** workflows take their GitHub token from the app, with `PIPELINE_TOKEN` as a fallback, so the kit still runs without raindrop; the manual install steps in `kit/README.md` become the procedure raindrop automates.
+
+## 8. Constraints and risks
 
 1. **Subscription rate limits are shared.** Interactive chats, and in phase 3 the workers, draw on one subscription. Phase 2's pipeline view should show recent usage; phase 3's worker cap must account for it.
 2. **The harness is a dependency.** Pin the Claude Code version, as `claude-role` does, and upgrade deliberately.
 3. **Webhooks need a public address.** Locally, use a forwarding tunnel or rely on the reconcile poll.
 4. **Terms of use.** Running Claude Code headless on the owner's own host, with their own token, for their own work is the same pattern as the Actions roles. Letting other people sign in with their claude.ai accounts is not something raindrop should do without checking the current terms; this is one reason it is single-user.
+5. **Phase 3 makes raindrop a single point of failure** for the pipeline (7.4), and moves compute and rate-limit use onto the owner's host and subscription.
 
-## 8. Open questions
+## 9. Open questions
 
-1. **Stack.** Proposed: TypeScript throughout (the Agent SDK has a first-class TypeScript version, and the UI and backend share types), with SQLite. Not yet agreed.
+1. **Stack.** The owner has no preference. Proposed: TypeScript throughout (the Agent SDK has a first-class TypeScript version, and the UI and backend share types), with SQLite.
 2. **Authentication.** Built-in login, or an access proxy.
 3. **Hosting target** for phase 1 onward.
 4. **Where role layouts and memory live.** raindrop-side (simpler, private) or in the project repository (versioned, consistent with "the repo is the source of truth"). The prompts are already in the repo.
@@ -179,3 +237,4 @@ raindrop holds a token that can push to the owner's repositories and spend their
 6. **Notifications.** Keep the kit's notifier task as a fallback when raindrop is down, or retire it once push notifications work.
 7. **Asset designer.** What tools it uses today to generate concept art and models, which raindrop sessions would have to provide (likely as MCP servers).
 8. **Dogfooding.** Install the kit on raindrop now (phase 0), or after the interface exists.
+9. **Personal account or organization** for projects (7.1, verify items 1 and 2).
